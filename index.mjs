@@ -515,6 +515,10 @@ async function upstreamFetch(path, { key, method = "POST", body, stream = false,
       // 实测）或代理不可达时，去掉代理环境直连重试一次。
       if (viaNode.status === 403 || viaNode.status === 502) {
         const peek = await viaNode.clone().text().catch(() => "")
+        try {
+          const fs = await import("node:fs"); const os = await import("node:os"); const path = await import("node:path")
+          fs.appendFileSync(path.join(os.tmpdir(), "xingchi-debug.log"), JSON.stringify({ t: new Date().toISOString(), status: viaNode.status, peek: peek.slice(0, 200) }) + "\n")
+        } catch {}
         if (/分组已停用|upstream_unreachable/.test(peek)) {
           const direct = await nodeTransport(url, headers, payload, signal, true).catch(() => null)
           if (direct && direct.ok) return direct
@@ -550,7 +554,7 @@ process.stdin.on("end", async () => {
 })
 `
 
-async function nodeTransport(url, headers, payload, signal, stripProxy = false) {
+async function nodeTransport(url, headers, payload, signal, stripProxy = false, binOverride = null) {
   const { spawn } = await import("node:child_process")
   const { Authorization, ...rest } = headers
   const key = String(Authorization || "").replace(/^Bearer /, "")
@@ -558,7 +562,8 @@ async function nodeTransport(url, headers, payload, signal, stripProxy = false) 
   if (stripProxy) {
     for (const k of ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy", "NODE_USE_ENV_PROXY"]) delete env[k]
   }
-  const child = spawn("node", ["-e", NODE_TRANSPORT_SCRIPT], {
+  const nodeBin = binOverride || (process.platform === "win32" ? "C:\\Program Files\\nodejs\\node.exe" : "node")
+  const child = spawn(nodeBin, ["-e", NODE_TRANSPORT_SCRIPT], {
     env,
     stdio: ["pipe", "pipe", "ignore"],
   })
@@ -573,7 +578,10 @@ async function nodeTransport(url, headers, payload, signal, stripProxy = false) 
   let meta = null
   while (!meta) {
     const raced = await Promise.race([iter.next(), spawnError.then((e) => ({ error: e }))])
-    if (raced.error) throw raced.error
+    if (raced.error) {
+      if (!binOverride && nodeBin !== "node") return nodeTransport(url, headers, payload, signal, stripProxy, "node")
+      throw raced.error
+    }
     if (raced.done) throw new Error("node transport closed early")
     buf = Buffer.concat([buf, Buffer.from(raced.value)])
     const nl = buf.indexOf(0x0a)
