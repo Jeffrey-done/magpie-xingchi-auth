@@ -915,6 +915,24 @@ export const XingchiPlugin = async (input, options) => {
                 res = await upstreamFetch(RESPONSES_PATH, { key: token, method: "POST", body: minimal, stream: true, signal: init?.signal, origin: optionOrigin, sessionId })
               }
             }
+            if (!res.ok && (res.status === 404 || res.status === 403)) {
+              // 池子轮换：所选模型已被移出分组时上游报 model_not_found /
+              // 分组已停用 / 客户端版本类 403。拉实时列表，所选不在池内就
+              // 用池内第一个模型重试一次（2026-12-31 实测池子在
+              // 6.3-astra 与 6.1-sol 之间轮换，静态列表必过期）。
+              const peek = await res.clone().text().catch(() => "")
+              if (/model_not_found|not supported by any configured account|分组已停用|仅支持最新官方/.test(peek)) {
+                const live = await fetchLiveModels(token, init?.signal, optionOrigin)
+                const liveIds = live ? Object.keys(live) : []
+                const alt = liveIds.find((id) => id !== upstreamBody.model)
+                if (alt && !liveIds.includes(upstreamBody.model)) {
+                  console.error(`[星驰] ${upstreamBody.model} 不在当前池内，改用 ${alt} 重试`)
+                  upstreamBody = { ...upstreamBody, model: alt }
+                  requestedModel = alt
+                  res = await upstreamFetch(RESPONSES_PATH, { key: token, method: "POST", body: upstreamBody, stream: true, signal: init?.signal, origin: optionOrigin, sessionId })
+                }
+              }
+            }
             if (!res.ok) {
               const text = await res.text().catch(() => "")
               const err = errorResponse(res.status, text || `星驰 HTTP ${res.status}`)
