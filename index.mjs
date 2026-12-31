@@ -510,7 +510,19 @@ async function upstreamFetch(path, { key, method = "POST", body, stream = false,
   // POST 生成请求改走 node 子进程传输；node 不可用时回落 fetch。
   if (method === "POST") {
     const viaNode = await nodeTransport(url, headers, payload, signal).catch(() => null)
-    if (viaNode) return viaNode
+    if (viaNode) {
+      // 代理出口被分组拒（mao 经本地代理 403 分组已停用、直连 200
+      // 实测）或代理不可达时，去掉代理环境直连重试一次。
+      if (viaNode.status === 403 || viaNode.status === 502) {
+        const peek = await viaNode.clone().text().catch(() => "")
+        if (/分组已停用|upstream_unreachable/.test(peek)) {
+          const direct = await nodeTransport(url, headers, payload, signal, true).catch(() => null)
+          if (direct && direct.ok) return direct
+          if (direct && viaNode.status === 502) return direct
+        }
+      }
+      return viaNode
+    }
   }
   return fetch(url, { method, headers, body: payload, signal, redirect: "error" })
 }
@@ -538,12 +550,16 @@ process.stdin.on("end", async () => {
 })
 `
 
-async function nodeTransport(url, headers, payload, signal) {
+async function nodeTransport(url, headers, payload, signal, stripProxy = false) {
   const { spawn } = await import("node:child_process")
   const { Authorization, ...rest } = headers
   const key = String(Authorization || "").replace(/^Bearer /, "")
+  const env = { ...process.env, XC_URL: url, XC_KEY: key, XC_HEADERS: JSON.stringify(rest) }
+  if (stripProxy) {
+    for (const k of ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy", "NODE_USE_ENV_PROXY"]) delete env[k]
+  }
   const child = spawn("node", ["-e", NODE_TRANSPORT_SCRIPT], {
-    env: { ...process.env, XC_URL: url, XC_KEY: key, XC_HEADERS: JSON.stringify(rest) },
+    env,
     stdio: ["pipe", "pipe", "ignore"],
   })
   const spawnError = new Promise((resolve) => child.once("error", resolve))
