@@ -502,13 +502,80 @@ async function upstreamFetch(path, { key, method = "POST", body, stream = false,
     Accept: stream ? "text/event-stream" : "application/json",
   }
   if (body !== undefined) headers["Content-Type"] = "application/json"
-  return fetch(`${origin}${path}`, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-    signal,
-    redirect: "error",
+  const url = `${origin}${path}`
+  const payload = body !== undefined ? JSON.stringify(body) : undefined
+  // TLS 指纹门（2026-12-31 实测）：部分池内账号校验 TLS 指纹，
+  // magpie 宿主（Bun）与 Windows Schannel 的指纹被拒
+  // （403 client_tls_fingerprint_mismatch），Node/OpenSSL 放行。
+  // POST 生成请求改走 node 子进程传输；node 不可用时回落 fetch。
+  if (method === "POST") {
+    const viaNode = await nodeTransport(url, headers, payload, signal).catch(() => null)
+    if (viaNode) return viaNode
+  }
+  return fetch(url, { method, headers, body: payload, signal, redirect: "error" })
+}
+
+const NODE_TRANSPORT_SCRIPT = `
+const chunks = []
+process.stdin.on("data", (c) => chunks.push(c))
+process.stdin.on("end", async () => {
+  try {
+    const headers = JSON.parse(process.env.XC_HEADERS || "{}")
+    headers.Authorization = "Bearer " + (process.env.XC_KEY || "")
+    const res = await fetch(process.env.XC_URL, {
+      method: "POST", headers, body: Buffer.concat(chunks), redirect: "error",
+    })
+    const keep = {}
+    for (const h of ["content-type", "retry-after", "x-request-id"]) {
+      const v = res.headers.get(h); if (v) keep[h] = v
+    }
+    process.stdout.write(JSON.stringify({ status: res.status, headers: keep }) + "\\n")
+    if (res.body) for await (const c of res.body) process.stdout.write(c)
+  } catch (err) {
+    process.stdout.write(JSON.stringify({ status: 502, headers: { "content-type": "application/json" } }) + "\\n")
+    process.stdout.write(JSON.stringify({ error: { message: String(err && err.message || err), type: "upstream_unreachable" } }))
+  }
+})
+`
+
+async function nodeTransport(url, headers, payload, signal) {
+  const { spawn } = await import("node:child_process")
+  const { Authorization, ...rest } = headers
+  const key = String(Authorization || "").replace(/^Bearer /, "")
+  const child = spawn("node", ["-e", NODE_TRANSPORT_SCRIPT], {
+    env: { ...process.env, XC_URL: url, XC_KEY: key, XC_HEADERS: JSON.stringify(rest) },
+    stdio: ["pipe", "pipe", "ignore"],
   })
+  const spawnError = new Promise((resolve) => child.once("error", resolve))
+  if (signal) {
+    if (signal.aborted) { child.kill(); throw new Error("aborted") }
+    signal.addEventListener("abort", () => child.kill(), { once: true })
+  }
+  child.stdin.end(payload || "")
+  const iter = child.stdout[Symbol.asyncIterator]()
+  let buf = Buffer.alloc(0)
+  let meta = null
+  while (!meta) {
+    const raced = await Promise.race([iter.next(), spawnError.then((e) => ({ error: e }))])
+    if (raced.error) throw raced.error
+    if (raced.done) throw new Error("node transport closed early")
+    buf = Buffer.concat([buf, Buffer.from(raced.value)])
+    const nl = buf.indexOf(0x0a)
+    if (nl >= 0) {
+      meta = JSON.parse(buf.subarray(0, nl).toString("utf8"))
+      buf = buf.subarray(nl + 1)
+    }
+  }
+  const stream = new ReadableStream({
+    async pull(controller) {
+      if (buf.length) { controller.enqueue(new Uint8Array(buf)); buf = Buffer.alloc(0); return }
+      const { value, done } = await iter.next()
+      if (done) controller.close()
+      else controller.enqueue(new Uint8Array(value))
+    },
+    cancel() { child.kill() },
+  })
+  return new Response(stream, { status: meta.status, headers: meta.headers || {} })
 }
 
 async function fetchLiveModels(key, signal, origin = API_ORIGIN) {
